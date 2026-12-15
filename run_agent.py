@@ -1,85 +1,38 @@
 import asyncio
-import json
 import os
 import sys
-from pathlib import Path
 from threading import Thread
 from typing import Any, TextIO
 
 import httpx
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.shared.exceptions import McpError
-from mcp.types import CallToolResult, TextContent, Tool
 
-from article_agent.articles import ROOT, SelectionError, validate_references
-from article_agent.model import ChatModel, ModelError, ModelSettings, answer_text
+from article_agent.articles import ROOT
+from article_agent.dialog import TOOLS, build_turn_graph, describe_tools
+from article_agent.model import ChatModel, ModelSettings
 
 
 INSTRUCTIONS = (
-    "Управляй агентом суммаризации. Выбери один инструмент по явной просьбе пользователя. "
+    "Управляй агентом для работы со статьями. Выбери один инструмент по просьбе пользователя. "
     "Суммаризируй весь набор только если пользователь явно просит обработать все статьи. "
     "Для конкретных статей передай references: список объектов с одним строковым id "
     "или полным title в каждом. Пример: статьи 2 и 4 — "
     '[{"id":"2"},{"id":"4"}]. '
-    "Если объём не указан, спроси, нужны все статьи или конкретные. "
+    "Если объём суммаризации не указан, спроси, нужны все статьи или конкретные. "
     "Если статью нельзя указать по ID или полному заголовку, попроси уточнить. "
+    "Для вопросов о конкретных фактах или условиях в статьях вызови read_articles "
+    "с явно указанными пользователем ID или полными заголовками. "
+    "Передавай все статьи, которые пользователь выбрал для ответа. "
+    'Пример: «Какой срок ответа в статье с ID 3?» — read_articles с references: [{"id":"3"}]. '
+    "Если вопрос по содержанию задан без ссылки на статью, ответь ровно: "
+    "«Укажите ID или полный заголовок статьи для ответа.» "
+    "Когда пользователь уточнит статью, выбери read_articles для исходного вопроса. "
     "Учитывай предыдущий запрос при ответе пользователя на уточнение. "
     "По явной просьбе завершить работу вызови stop_agent. "
     "Для уточнения ответь коротким вопросом по-русски без вызова инструмента."
 )
-TOOLS = {"summarize_all_articles", "summarize_selected_articles", "stop_agent"}
-
-
-def describe_tools(tools: list[Tool]) -> list[dict[str, Any]]:
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.inputSchema,
-            },
-        }
-        for tool in tools
-        if tool.name in TOOLS
-    ]
-
-
-def parse_call(calls: object) -> tuple[str, dict[str, Any]]:
-    if not isinstance(calls, list) or len(calls) != 1:
-        raise SelectionError("Уточните один запрос: все статьи, конкретные статьи или выход.")
-    try:
-        function = calls[0]["function"]
-        name = function["name"]
-        arguments = json.loads(function["arguments"])
-    except (ValueError, KeyError, TypeError) as error:
-        raise ModelError("Модель вернула непонятный вызов инструмента.") from error
-    if not isinstance(name, str) or name not in TOOLS or not isinstance(arguments, dict):
-        raise ModelError("Модель предложила неподдерживаемый инструмент или аргументы.")
-    if name == "summarize_selected_articles":
-        if set(arguments) != {"references"}:
-            raise SelectionError("Укажите ID или полные заголовки нужных статей.")
-        validate_references(arguments["references"])
-    elif arguments:
-        raise ModelError("Этот инструмент вызывается без аргументов.")
-    return name, arguments
-
-
-def format_result(name: str, result: CallToolResult) -> tuple[str, bool, bool]:
-    if result.isError:
-        message = " ".join(block.text for block in result.content if isinstance(block, TextContent))
-        return message or "Ошибка при вызове MCP-инструмента.", False, False
-
-    data = result.structuredContent or {}
-    if name == "stop_agent" and data.get("stop") is True:
-        return "Работа агента завершена.", True, False
-    if name == "summarize_selected_articles" and data.get("status") == "selection_error":
-        return str(data["message"]), False, True
-    if name != "stop_agent" and data.get("status") == "ok":
-        path = Path(data["path"])
-        return f"Файл: {path}\nКоличество выжимок: {data['count']}", False, False
-    return "MCP-инструмент вернул ответ в неожиданном формате.", False, False
 
 
 async def read_request(source: TextIO) -> str | None:
@@ -108,42 +61,29 @@ async def read_request(source: TextIO) -> str | None:
 async def interact(
     session: ClientSession, model: ChatModel, tools: list[dict[str, Any]]
 ) -> None:
+    graph = build_turn_graph(session, model, tools)
     # Отдельный буфер защищает sys.stdin от блокировки при прерывании чтения.
     source = open(
         sys.stdin.fileno(), encoding=sys.stdin.encoding, errors=sys.stdin.errors, closefd=False
     )
-    conversation = [{"role": "system", "content": INSTRUCTIONS}]
+    instructions = SystemMessage(INSTRUCTIONS)
+    clarification: list[BaseMessage] = []
     while True:
         request = await read_request(source)
         if request is None:
             break
         if not request.strip():
             continue
-        conversation.append({"role": "user", "content": request.strip()})
-
-        try:
-            message = await model.complete(conversation, tools=tools)
-            calls = message.get("tool_calls")
-            if not calls:
-                question = answer_text(message)
-                if not question:
-                    raise ModelError("Модель вернула пустой ответ.")
-                reply, stop, clarify = question, False, True
-            else:
-                name, arguments = parse_call(calls)
-                reply, stop, clarify = format_result(name, await session.call_tool(name, arguments))
-        except SelectionError as error:
-            reply, stop, clarify = str(error), False, True
-        except (ModelError, McpError) as error:
-            reply, stop, clarify = str(error), False, False
-
-        print(reply, flush=True)
-        if stop:
+        message = HumanMessage(request.strip())
+        state = await graph.ainvoke({"messages": [instructions, *clarification, message]})
+        result = state["result"]
+        print(result.reply, flush=True)
+        if result.stop:
             break
-        if clarify:
-            conversation.append({"role": "assistant", "content": reply})
+        if result.clarify:
+            clarification.extend([message, AIMessage(result.reply)])
         else:
-            del conversation[1:]
+            clarification.clear()
     source.close()
 
 
@@ -155,14 +95,14 @@ async def run_session() -> None:
         cwd=ROOT,
         env=dict(os.environ),
     )
-    async with httpx.AsyncClient(timeout=180) as client:
+    async with httpx.AsyncClient() as client:
         async with stdio_client(server) as (read, write):
             async with ClientSession(read, write) as session:
                 async with asyncio.timeout(15):
                     await session.initialize()
                     tools = describe_tools((await session.list_tools()).tools)
                 if {tool["function"]["name"] for tool in tools} != TOOLS:
-                    raise RuntimeError("MCP-сервер не предоставил все три инструмента.")
+                    raise RuntimeError("MCP-сервер не предоставил все необходимые инструменты.")
                 print("Агент готов. Введите запрос или нажмите Ctrl+C для выхода.", flush=True)
                 await interact(session, ChatModel(client, settings), tools)
 

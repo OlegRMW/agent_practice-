@@ -1,4 +1,4 @@
-import httpx
+from httpx import AsyncClient
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -18,8 +18,9 @@ async def summarize(
         if references is not None:
             articles = select_articles(articles, references)
         settings = ModelSettings.from_env()
-        async with httpx.AsyncClient(timeout=180) as client:
-            summaries = await summarize_articles(articles, ChatModel(client, settings).summarize)
+        async with AsyncClient() as client:
+            model = ChatModel(client, settings)
+            summaries = await summarize_articles(articles, model.summarize)
         return {"status": "ok", **save_summaries(summaries)}
     except SelectionError as error:
         return {"status": "selection_error", "message": str(error)}
@@ -41,6 +42,26 @@ async def summarize_selected_articles(
     полем id или title в каждом. Пример: [{"id": "2"}, {"title": "Полный заголовок"}].
     """
     return await summarize(references)
+
+
+@server.tool()
+async def read_articles(references: list[ArticleReference]) -> dict[str, str | list[dict[str, str]]]:
+    """Прочитать исходный текст явно выбранных статей для ответа на вопрос по содержанию.
+
+    references — непустой список объектов с одним строковым id или полным title.
+    Если пользователь не указал статью, сначала уточни её ID или заголовок.
+    """
+    try:
+        articles = select_articles(load_articles(), references)
+    except SelectionError as error:
+        return {"status": "selection_error", "message": str(error)}
+    except ArticleError as error:
+        raise ToolError(str(error)) from error
+
+    return {
+        "status": "ok",
+        "articles": [{"id": article.id, "title": article.title, "text": article.text} for article in articles],
+    }
 
 
 @server.tool()
